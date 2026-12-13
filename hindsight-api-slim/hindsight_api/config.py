@@ -1157,6 +1157,7 @@ ENV_MODEL_INIT_TIMEOUT = "HINDSIGHT_API_MODEL_INIT_TIMEOUT"
 # Worker configuration (distributed task processing)
 ENV_WORKER_ENABLED = "HINDSIGHT_API_WORKER_ENABLED"
 ENV_WORKER_ID = "HINDSIGHT_API_WORKER_ID"
+ENV_WORKER_ID_GUARD = "HINDSIGHT_API_WORKER_ID_GUARD"
 ENV_WORKER_POLL_INTERVAL_MS = "HINDSIGHT_API_WORKER_POLL_INTERVAL_MS"
 ENV_WORKER_MAX_RETRIES = "HINDSIGHT_API_WORKER_MAX_RETRIES"
 ENV_WORKER_TASK_RETRY_BACKOFF_SECONDS = "HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS"
@@ -2376,6 +2377,10 @@ DEFAULT_MODEL_INIT_TIMEOUT = 300  # seconds (cap on startup model/connection ini
 # Worker configuration (distributed task processing)
 DEFAULT_WORKER_ENABLED = True  # API runs worker by default (standalone mode)
 DEFAULT_WORKER_ID = None  # Will use hostname if not specified
+# Refuse to poll while another live process holds the same worker id (PostgreSQL session
+# advisory lock). Off by default: behind a transaction-mode pooler (PgBouncer) a session lock is not
+# pinned to one server connection, and a false refusal would leave nothing polling.
+DEFAULT_WORKER_ID_GUARD = False
 DEFAULT_WORKER_POLL_INTERVAL_MS = 500  # Poll database every 500ms
 DEFAULT_WORKER_MAX_RETRIES = 3  # Max retries before marking task failed
 DEFAULT_WORKER_TASK_RETRY_BACKOFF_SECONDS = 60  # Seconds between retries on transient task failure
@@ -4578,6 +4583,9 @@ class HindsightConfig:
     reflect_kb_search_budget: str = DEFAULT_REFLECT_KB_SEARCH_BUDGET
     # Per bank: the instructions an MCP client receives in the initialize response (None = none)
     mcp_server_instructions: str | None = DEFAULT_MCP_SERVER_INSTRUCTIONS
+    # Hold a session advisory lock on the worker id so two live processes cannot share it
+    # (see DEFAULT_WORKER_ID_GUARD). Last, with a default, so positional/dict builders keep working.
+    worker_id_guard: bool = DEFAULT_WORKER_ID_GUARD
 
     # Class-level sets for configuration categorization
 
@@ -6335,6 +6343,7 @@ class HindsightConfig:
             # Worker configuration
             worker_enabled=os.getenv(ENV_WORKER_ENABLED, str(DEFAULT_WORKER_ENABLED)).lower() == "true",
             worker_id=os.getenv(ENV_WORKER_ID) or DEFAULT_WORKER_ID,
+            worker_id_guard=_parse_boolean_env(ENV_WORKER_ID_GUARD, DEFAULT_WORKER_ID_GUARD),
             worker_poll_interval_ms=int(os.getenv(ENV_WORKER_POLL_INTERVAL_MS, str(DEFAULT_WORKER_POLL_INTERVAL_MS))),
             worker_max_retries=int(os.getenv(ENV_WORKER_MAX_RETRIES, str(DEFAULT_WORKER_MAX_RETRIES))),
             worker_task_retry_backoff_seconds=int(

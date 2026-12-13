@@ -6540,6 +6540,7 @@ class MemoryEngine(MemoryEngineInterface):
             pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
             ensure_extensions=self._backend.supports_bm25,
             store_owned_memories=get_memories().store_owned,
+            embedding_model=embedding_model_id(self.embeddings),
         )
 
     async def _migrate_base_schema(self, db_url: str, tenants: list[Tenant]) -> None:

@@ -1012,6 +1012,10 @@ async def test_run_migration_without_schema_runs_optional_post_migration_hooks(m
         schema: str | None = None,
         vector_extension: str = "pgvector",
         store_owned_memories: bool = False,
+        # Mirrors the real signature, which gained the configured model's id for the startup
+        # embedding-model check. Not asserted here: this test is about which hooks run, and the
+        # admin CLI passes no model (test_embedding_model_guard.py covers the check itself).
+        embedding_model: str | None = None,
     ) -> None:
         calls["ensure_embedding_dimension"].append((database_url, dimension, schema, vector_extension))
 

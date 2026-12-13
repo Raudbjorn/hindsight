@@ -4696,7 +4696,7 @@ def create_app(
 
         from hindsight_api.config import get_config
         from hindsight_api.loop_lag import install as _install_loop_lag
-        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker import WorkerIdInUseError, WorkerPoller
 
         config = get_config()
 
@@ -4768,6 +4768,17 @@ def create_app(
             worker_id = config.worker_id or socket.gethostname()
             worker_id_source = "HINDSIGHT_API_WORKER_ID" if config.worker_id else "hostname (default)"
             logging.info(f"Worker id: {worker_id} (source: {worker_id_source})")
+            worker_id_guard = config.worker_id_guard
+            if worker_id_guard and config.workers > 1:
+                # Every uvicorn process runs this lifespan under the same id: the guard would leave
+                # all but one of them without a poller. Those processes share the id as before.
+                logging.warning(
+                    f"HINDSIGHT_API_WORKER_ID_GUARD is on, but {config.workers} API processes share worker "
+                    f"id {worker_id!r}; the guard is skipped here. Run one API process with an embedded "
+                    "worker, or set HINDSIGHT_API_WORKER_ENABLED=false and run standalone workers, each "
+                    "with its own id."
+                )
+                worker_id_guard = False
             # Convert default schema to None for SQL compatibility (no schema prefix)
             schema = None if config.database_schema == DEFAULT_DATABASE_SCHEMA else config.database_schema
             poller = WorkerPoller(
@@ -4783,6 +4794,7 @@ def create_app(
                 slot_reservations=config.worker_slot_reservations,
                 consolidation_bank_priority=config.worker_consolidation_bank_priority or None,
                 on_wall_timeout=memory.on_task_wall_timeout,
+                worker_id_guard=worker_id_guard,
             )
             poller_task = asyncio.create_task(poller.run())
             _stop_claiming_on_sigterm(poller, asyncio.get_running_loop())
@@ -4817,8 +4829,8 @@ def create_app(
                 poller_task.cancel()
                 try:
                     await poller_task
-                except asyncio.CancelledError:
-                    pass
+                except (asyncio.CancelledError, WorkerIdInUseError):
+                    pass  # a refused worker id was already logged by the poller; the API keeps serving
             logging.info("Worker poller stopped")
 
         # Call tenant extension shutdown hook

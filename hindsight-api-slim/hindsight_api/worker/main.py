@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 from ..config import get_config, load_dotenv_for_entrypoint
 from ..engine.task_backend import WorkerTaskBackend
 from ..utils import configure_stdio
-from .poller import WorkerPoller
+from .poller import WorkerIdInUseError, WorkerPoller
 
 if TYPE_CHECKING:
     import uvicorn
@@ -402,6 +402,7 @@ def main():
             consolidation_bank_priority=config.worker_consolidation_bank_priority or None,
             max_retries=config.worker_max_retries,
             on_wall_timeout=memory.on_task_wall_timeout,
+            worker_id_guard=config.worker_id_guard,
         )
 
         # Create the HTTP app for metrics/health
@@ -456,6 +457,21 @@ def main():
         poller_task = asyncio.create_task(poller.run())
         http_task = asyncio.create_task(server.serve())
 
+        # A poller that stops on its own (worker id held by another live process, failed
+        # start) must end the process with a failure, not leave it serving /health while
+        # nothing polls: a supervisor then shows the error and restarts it.
+        poller_failed = False
+
+        def _on_poller_done(task: asyncio.Task) -> None:
+            nonlocal poller_failed
+            if task.cancelled() or task.exception() is None:
+                return
+            poller_failed = True
+            print(f"ERROR: poller stopped: {task.exception()}", flush=True)
+            shutdown_requested.set()
+
+        poller_task.add_done_callback(_on_poller_done)
+
         print(f"Worker started. Metrics available at http://{args.http_host}:{args.http_port}/metrics")
 
         # Wait for shutdown signal
@@ -476,8 +492,8 @@ def main():
         poller_task.cancel()
         try:
             await poller_task
-        except asyncio.CancelledError:
-            pass
+        except (asyncio.CancelledError, WorkerIdInUseError):
+            pass  # a refused worker id was already logged by the poller
 
         # Wait for HTTP server to finish
         try:
@@ -501,6 +517,8 @@ def main():
         shutdown_tracing()
 
         print("Worker shutdown complete")
+        if poller_failed:
+            sys.exit(1)
 
     def cleanup():
         """Synchronous cleanup for atexit."""

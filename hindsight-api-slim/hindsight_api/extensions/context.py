@@ -120,10 +120,14 @@ class DefaultExtensionContext(ExtensionContext):
         # Ensure the embedding column dimension matches the model's dimension: migrations
         # create the columns with a default dimension.
         embedding_dimension: int | None = None
+        embedding_model: str | None = None
         if self._memory_engine is not None:
             embeddings = getattr(self._memory_engine, "embeddings", None)
             if embeddings is not None:
+                from hindsight_api.engine.embeddings import embedding_model_id
+
                 embedding_dimension = getattr(embeddings, "dimension", None)
+                embedding_model = embedding_model_id(embeddings)
 
         # One call, not four: run_migrations_for_schemas is the migration-isolation
         # boundary. Calling run_migrations() and then the ensure_* helpers separately
@@ -143,6 +147,7 @@ class DefaultExtensionContext(ExtensionContext):
             text_search_extension=config.text_search_extension,
             pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
             store_owned_memories=get_memories().store_owned,
+            embedding_model=embedding_model,
         )
 
         # Provision any extension-owned bank-scoped tables for this schema,

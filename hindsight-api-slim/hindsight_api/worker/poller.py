@@ -18,7 +18,7 @@ import signal
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -245,6 +245,22 @@ PROGRESS_LOG_INTERVAL = 30
 TERMINAL_WRITE_DEADLINE_S = 300.0
 TERMINAL_WRITE_MAX_BACKOFF_S = 30.0
 
+# Worker-id guard: a PostgreSQL session advisory lock keeps one worker id to one live process.
+# Startup recovery and the shutdown hand-back both reset every 'processing' row under this
+# worker's id, so two live processes sharing an id -- an API running its embedded worker beside a
+# standalone worker, both defaulting to the hostname -- requeue each other's in-flight tasks on
+# every restart and shutdown, and those tasks then run twice. The two-key lock form lives in its
+# own key space (pg_locks.objsubid = 2), apart from the bigint migration lock; the class key is
+# "HSWI" in ASCII.
+_WORKER_ID_LOCK_CLASS = 0x48535749
+# How often the lock's connection is checked. A lost connection loses the lock with it.
+_WORKER_ID_LOCK_CHECK_S = 30.0
+
+
+class WorkerIdInUseError(RuntimeError):
+    """Another live process holds this worker id, so this poller must not claim or recover tasks."""
+
+
 # A terminal write that fails because the task's own operations table is gone
 # can never succeed: the schema was dropped (the tenant was deleted) while the
 # task ran, and the row went with it. Postgres reports a missing relation or
@@ -386,6 +402,7 @@ class WorkerPoller:
         consolidation_bank_priority: dict[str, int] | None = None,
         max_retries: int = 3,
         on_wall_timeout: Callable[[dict[str, Any], str | None, str, str], Awaitable[None]] | None = None,
+        worker_id_guard: bool = False,
     ):
         """
         Initialize the worker poller.
@@ -417,6 +434,12 @@ class WorkerPoller:
                 runs for that outcome; this hook is how the engine still gets told.
                 Called after the operation row is already failed, and outside the
                 cancelled task, so it can safely do its own DB work.
+            worker_id_guard: Hold a PostgreSQL session advisory lock on ``worker_id`` for the
+                poller's life, and refuse to start while another live process holds it
+                (raises :class:`WorkerIdInUseError` from :meth:`run`). Off by default; the API
+                and the worker CLI pass ``HINDSIGHT_API_WORKER_ID_GUARD`` (default off). The
+                lock is released by :meth:`shutdown_graceful`, so a caller that turns the guard
+                on must call it. Ignored on non-PostgreSQL backends.
         """
         self._backend = backend
         self._worker_id = worker_id
@@ -470,6 +493,16 @@ class WorkerPoller:
         # Startup recovery runs beside the polling loop, not before it: with tens
         # of thousands of tenant schemas the walk takes minutes (#5407).
         self._recovery_task: asyncio.Task | None = None
+        # Worker-id guard (see _WORKER_ID_LOCK_CLASS). The lock lives on a pool connection held
+        # for as long as the lock is; the pool skips asyncpg's reset query, so the lock has to be
+        # released explicitly before that connection goes back.
+        self._worker_id_guard = worker_id_guard
+        self._worker_id_lock_stack: AsyncExitStack | None = None
+        self._worker_id_lock_conn: Any = None
+        self._worker_id_lock_holder = "holder not visible"
+        # Set when another live process holds this id: from then on this poller neither claims
+        # nor hands back rows, since every 'processing' row under the id may be that process's.
+        self._worker_id_conflict: WorkerIdInUseError | None = None
         # Track active tasks locally: operation_id -> ActiveTaskInfo
         self._active_tasks: dict[str, ActiveTaskInfo] = {}
         # Track in-flight tasks by operation type
@@ -1966,7 +1999,14 @@ class WorkerPoller:
         within seconds instead of after a walk of every tenant schema (#5407).
         The DB clock is read first: recovery only touches rows claimed before
         it, never the ones this run claims meanwhile.
+
+        With the worker-id guard on, the id's lock is taken before anything else:
+        another live process holding it raises :class:`WorkerIdInUseError` before
+        recovery or any claim. Losing the lock later to another process stops
+        claiming and raises the same error once the polling loop has ended.
         """
+        if self._worker_id_guard:
+            await self._guard_worker_id()
         # Read in UTC and tag it: Oracle hands back SYS_EXTRACT_UTC(SYSTIMESTAMP), a naive
         # UTC timestamp, and the backends treat naive timestamps as UTC.
         try:
@@ -1975,14 +2015,202 @@ class WorkerPoller:
         except Exception:
             # Callers run this as a bare task: without a log a dead poller is silent (#5413).
             logger.exception(f"Worker {self._worker_id} failed to start polling")
+            # Nothing was claimed: do not keep the id (or a pool connection) for a dead poller.
+            await self._release_worker_id_lock()
             raise
         started_at = started_at.replace(tzinfo=timezone.utc)
         self._recovery_task = asyncio.create_task(self._run_recovery(started_at))
+        keeper = asyncio.create_task(self._keep_worker_id_lock()) if self._worker_id_lock_conn is not None else None
         try:
             await self._poll_loop()
         finally:
             if not self._recovery_task.done():
                 self._recovery_task.cancel()
+            if keeper is not None and not keeper.done():
+                keeper.cancel()
+                await asyncio.wait([keeper], timeout=_CANCEL_DRAIN_TIMEOUT)
+            # The lock is NOT released here. The loop also ends at begin_shutdown(), which the
+            # API calls from its SIGTERM handler well before shutdown_graceful() hands rows back;
+            # a free lock in between would let a replacement under the same id start claiming,
+            # and that hand-back would then requeue the replacement's tasks. shutdown_graceful()
+            # releases it once nothing runs under the id any more.
+        if self._worker_id_conflict is not None:
+            raise self._worker_id_conflict
+
+    def _worker_id_lock_args(self) -> tuple[int, str]:
+        # The schema is part of the key: deployments sharing a database but not a schema recover
+        # only their own schema's rows, so the same id there is no collision.
+        return _WORKER_ID_LOCK_CLASS, f"{self._schema or ''}/{self._worker_id}"
+
+    def _worker_id_in_use_message(self) -> str:
+        return (
+            f"Worker id {self._worker_id!r} is already held by another live process "
+            f"({self._worker_id_lock_holder}). Two processes polling under one id requeue each other's "
+            "in-flight tasks on every restart and shutdown, and those tasks then run twice. Give each "
+            "process its own id (HINDSIGHT_API_WORKER_ID for the API's embedded worker, --worker-id or "
+            "HINDSIGHT_API_WORKER_ID for a standalone worker), or set HINDSIGHT_API_WORKER_ENABLED=false "
+            "on the API when standalone workers do the work. This poller will not claim tasks."
+        )
+
+    async def _guard_worker_id(self) -> None:
+        """Take this worker id's lock, or refuse to start while another live process holds it."""
+        if self._backend.backend_type != "postgresql":
+            logger.info(
+                f"Worker {self._worker_id}: the worker-id guard needs PostgreSQL advisory locks; "
+                f"skipped on {self._backend.backend_type}"
+            )
+            return
+        try:
+            taken = await self._take_worker_id_lock()
+        except Exception:
+            logger.exception(f"Worker {self._worker_id} failed to start polling")
+            raise
+        if not taken:
+            self._worker_id_conflict = WorkerIdInUseError(self._worker_id_in_use_message())
+            logger.critical(str(self._worker_id_conflict))
+            raise self._worker_id_conflict
+        logger.info(f"Worker {self._worker_id} holds its worker-id lock")
+
+    async def _take_worker_id_lock(self) -> bool:
+        """Try the lock on a pool connection kept for as long as the lock is held.
+
+        Returns False, holding nothing, when another session holds it. Raises when the
+        database cannot be reached; the caller decides whether that is fatal.
+        """
+        stack = AsyncExitStack()
+        try:
+            conn = await stack.enter_async_context(self._backend.acquire())
+            taken = await conn.fetchval("SELECT pg_try_advisory_lock($1, hashtext($2))", *self._worker_id_lock_args())
+            if not taken:
+                self._worker_id_lock_holder = await self._describe_worker_id_lock_holder(conn)
+                await stack.aclose()
+                return False
+        except BaseException:
+            await stack.aclose()
+            raise
+        self._worker_id_lock_stack = stack
+        self._worker_id_lock_conn = conn
+        return True
+
+    async def _describe_worker_id_lock_holder(self, conn: Any) -> str:
+        """Name the session holding this id's lock, for the refusal message. Best effort."""
+        try:
+            row = await conn.fetchrow(
+                """
+                SELECT a.pid, host(a.client_addr) AS addr, a.application_name, a.backend_start
+                FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
+                  AND l.classid = $1::oid AND l.objid = hashtext($2)::oid
+                  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                LIMIT 1
+                """,
+                *self._worker_id_lock_args(),
+            )
+        except Exception as e:  # pg_stat_activity can be restricted on managed Postgres
+            return f"holder not visible: {e}"
+        if row is None:
+            return "holder not visible"
+        app = f" {row['application_name']!r}" if row["application_name"] else ""
+        return (
+            f"backend pid {row['pid']}{app} from {row['addr'] or 'a local socket'}, "
+            f"connected since {row['backend_start']}"
+        )
+
+    async def _release_worker_id_lock(self) -> None:
+        """Unlock and return the lock's connection to the pool. Idempotent.
+
+        The pool skips asyncpg's reset query (no ``pg_advisory_unlock_all`` on release), so a
+        connection whose unlock did not succeed -- an error, a cancellation, or ``false`` -- is
+        terminated instead of returned: ending its session is what frees the lock.
+        """
+        stack, conn = self._worker_id_lock_stack, self._worker_id_lock_conn
+        if stack is None:
+            return
+        self._worker_id_lock_stack = None
+        self._worker_id_lock_conn = None
+        unlocked = False
+        try:
+            unlocked = bool(
+                await conn.fetchval("SELECT pg_advisory_unlock($1, hashtext($2))", *self._worker_id_lock_args())
+            )
+        except Exception as e:
+            logger.debug(f"Worker {self._worker_id}: worker-id unlock failed ({e}); dropping its session")
+        finally:
+            if not unlocked:
+                self._drop_worker_id_lock_session(conn)
+            try:
+                await stack.aclose()
+            except Exception as e:
+                logger.debug(f"Worker {self._worker_id}: releasing the worker-id lock connection failed ({e})")
+
+    def _drop_worker_id_lock_session(self, conn: Any) -> None:
+        """End the lock connection's session; the pool replaces a closed connection on release."""
+        raw = getattr(conn, "_conn", None)  # PostgresConnection wraps an asyncpg.Connection
+        if raw is None:
+            logger.warning(
+                f"Worker {self._worker_id}: cannot drop the worker-id lock session; the lock may stay "
+                "with a pooled connection until it is replaced"
+            )
+            return
+        try:
+            if not raw.is_closed():
+                raw.terminate()
+        except Exception as e:
+            logger.debug(f"Worker {self._worker_id}: terminating the worker-id lock session failed ({e})")
+
+    async def _confirm_worker_id_lock(self) -> bool:
+        """Before rows under this id are handed back: is the id still this process's?
+
+        The keeper stops with the polling loop, so the lock can have been lost since (a database
+        restart during the drain). It is retaken once; if another process holds it now, the rows
+        under the id may be that process's running work.
+        """
+        conn = self._worker_id_lock_conn
+        if conn is not None:
+            try:
+                await conn.fetchval("SELECT 1")
+                return True
+            except Exception as e:
+                logger.warning(f"Worker {self._worker_id} lost its worker-id lock connection ({e}); retaking it")
+                await self._release_worker_id_lock()
+        try:
+            return await self._take_worker_id_lock()
+        except Exception as e:
+            logger.warning(f"Worker {self._worker_id} could not retake its worker-id lock: {e}")
+            return False
+
+    async def _keep_worker_id_lock(self) -> None:
+        """Hold the lock for the poller's life; take it back after its connection is lost.
+
+        A database restart drops every session lock at once. Without retaking it, the next
+        process to start under this id would find it free and recover this one's tasks.
+        Only another live holder is fatal; a database that is down is retried every tick.
+        """
+        while not self._shutdown.is_set():
+            try:
+                await asyncio.wait_for(self._shutdown.wait(), timeout=_WORKER_ID_LOCK_CHECK_S)
+                return
+            except TimeoutError:
+                pass
+            conn = self._worker_id_lock_conn
+            if conn is not None:
+                try:
+                    await conn.fetchval("SELECT 1")
+                    continue
+                except Exception as e:
+                    logger.warning(f"Worker {self._worker_id} lost its worker-id lock connection ({e}); retaking it")
+                    await self._release_worker_id_lock()
+            try:
+                if await self._take_worker_id_lock():
+                    logger.info(f"Worker {self._worker_id} retook its worker-id lock")
+                    continue
+            except Exception as e:
+                logger.warning(f"Worker {self._worker_id} could not retake its worker-id lock yet: {e}")
+                continue
+            self._worker_id_conflict = WorkerIdInUseError(self._worker_id_in_use_message())
+            logger.critical(str(self._worker_id_conflict))
+            self.begin_shutdown()
+            return
 
     async def _run_recovery(self, claimed_before: datetime) -> None:
         try:
@@ -2140,9 +2368,27 @@ class WorkerPoller:
         # Anything still 'processing' under this worker id is work nobody is
         # running. Hand it back now instead of waiting for a startup recovery
         # that a hostname-derived worker id will never see again (issue #3228).
-        released = await self.release_own_tasks()
-        if released:
-            logger.warning(f"Worker {self._worker_id} returned {released} in-flight operations to 'pending'")
+        # Unless another live process holds the id: then those rows may be its
+        # running work, and handing them back would make them run twice.
+        if self._worker_id_conflict is not None:
+            logger.warning(
+                f"Worker {self._worker_id} shares its id with another live process; "
+                "leaving 'processing' rows under it to that process"
+            )
+        elif (
+            self._worker_id_guard
+            and self._backend.backend_type == "postgresql"
+            and not await self._confirm_worker_id_lock()
+        ):
+            logger.warning(
+                f"Worker {self._worker_id} could not confirm it still holds its worker-id lock; "
+                "leaving 'processing' rows under it to the id's holder or a later recovery"
+            )
+        else:
+            released = await self.release_own_tasks()
+            if released:
+                logger.warning(f"Worker {self._worker_id} returned {released} in-flight operations to 'pending'")
+        await self._release_worker_id_lock()
 
     async def _log_progress_if_due(self):
         """Log progress stats every PROGRESS_LOG_INTERVAL seconds.

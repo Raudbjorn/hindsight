@@ -2838,7 +2838,8 @@ Configuration for background task processing. By default, the API processes task
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `HINDSIGHT_API_WORKER_ENABLED` | Enable the internal worker in the API process. Set to `false` to stop this process claiming and running queued background operations (consolidation, retain, mental model refresh) — this, not the maintenance interval knobs, is what quiesces execution. | `true` |
-| `HINDSIGHT_API_WORKER_ID` | Unique worker identifier | hostname |
+| `HINDSIGHT_API_WORKER_ID` | Unique worker identifier. It must be unique per process: startup recovery and shutdown hand back every in-flight operation under the id, so an API with its embedded worker and a standalone worker on the same host both defaulting to the hostname would requeue each other's work. Set it on each, or disable the embedded worker. | hostname |
+| `HINDSIGHT_API_WORKER_ID_GUARD` | Hold a PostgreSQL session advisory lock on the worker id while polling, and refuse to start a poller whose id another live process holds (the error names the holding session). A worker CLI so refused exits with status 1; the API keeps serving without its embedded worker. Skipped in an API started with `--workers` above 1, whose processes share one id. Leave it off behind a transaction-mode pooler such as PgBouncer, where a session lock is not pinned to one server connection. PostgreSQL only. | `false` |
 | `HINDSIGHT_API_WORKER_POLL_INTERVAL_MS` | Database polling interval in milliseconds | `500` |
 | `HINDSIGHT_API_WORKER_MAX_RETRIES` | Max retries before marking task failed | `3` |
 | `HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS` | Seconds between retries on transient task failure | `60` |

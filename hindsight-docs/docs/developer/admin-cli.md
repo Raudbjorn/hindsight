@@ -183,6 +183,8 @@ Switch to a different embedding model: re-embed every stored memory and mental m
 
 You need it for **any** model change, even one with the same dimension. Without it, old and new vectors end up mixed and recall degrades. A server also refuses to start on a model of a different dimension than the stored vectors.
 
+A same-dimension switch is caught too, once the model is on record: `reembed` records the model it wrote with, and a server that starts on another model refuses to start until the vectors are re-embedded. A table that is still empty records the configured model on first start. A populated table with no record (one written before this check, or never re-embedded) only logs a warning at startup, because the model that wrote it can't be told from the rows. Running `reembed` once records it.
+
 ```bash
 hindsight-admin reembed --schema <name> | --all-schemas [OPTIONS]
 ```

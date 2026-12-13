@@ -6,6 +6,6 @@ This package provides:
 - main: CLI entry point for hindsight-worker
 """
 
-from .poller import WorkerPoller
+from .poller import WorkerIdInUseError, WorkerPoller
 
-__all__ = ["WorkerPoller"]
+__all__ = ["WorkerIdInUseError", "WorkerPoller"]

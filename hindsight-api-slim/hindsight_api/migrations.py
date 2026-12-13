@@ -33,6 +33,7 @@ from alembic.config import Config
 from alembic.script.revision import ResolutionError
 from alembic.util.exc import CommandError
 from sqlalchemy import Connection, create_engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from ._pg_extensions import (
@@ -777,6 +778,7 @@ def ensure_embedding_dimension(
     schema: str | None = None,
     vector_extension: str = "pgvector",
     store_owned_memories: bool = False,
+    embedding_model: str | None = None,
 ) -> None:
     """
     Ensure the embedding column dimension matches the model's dimension for all tables.
@@ -795,6 +797,9 @@ def ensure_embedding_dimension(
             search. memory_units is left untouched (its rows live in the store), and
             mental_models.embedding still follows the model — Postgres keeps writing it — but
             carries no vector index, because the store answers every mental-model vector query
+        embedding_model: ``embedding_model_id()`` of the configured model. When given, startup also
+            refuses a populated memory_units.embedding recorded as another model's (see
+            :func:`_check_embedding_model`).
 
     Raises:
         RuntimeError: If dimension mismatch with existing data
@@ -824,6 +829,8 @@ def ensure_embedding_dimension(
 
         if not store_owned_memories:
             _migrate_table_embedding_dimension(conn, schema_name, "memory_units", required_dimension, vector_ext)
+            if embedding_model:
+                _check_embedding_model(conn, schema_name, "memory_units", embedding_model)
         _migrate_table_embedding_dimension(
             conn, schema_name, "mental_models", required_dimension, vector_ext, indexed=not store_owned_memories
         )
@@ -842,6 +849,75 @@ def ensure_embedding_dimension(
         # embedding column at all (dropped in migration d4f6a8c2e1b3) — invalidate stores no
         # embedding and revert recomputes one — so there is no archive vector to re-dimension
         # and a model switch can't trip a dimension mismatch there (#2209).
+
+
+def _check_embedding_model(conn: Connection, schema_name: str, table_name: str, required_model: str) -> None:
+    """Refuse to start when ``table_name``'s stored vectors come from another embedding model.
+
+    The dimension check above cannot see this: two models of the same size produce vectors of the
+    same shape from unrelated spaces, so every recall would compare the query with noise and still
+    return rows. ``hindsight-admin reembed`` records the model on the column (its comment, see
+    ``admin/reembed.py``); this compares that record with the configured model.
+
+    - Recorded and equal: nothing to do.
+    - No vectors stored yet: record the configured model, so a later switch is caught.
+    - Vectors stored, no record (deployments from before this check, or never re-embedded): warn
+      only. What wrote them cannot be told from the rows, and refusing would stop every existing
+      deployment.
+    - Vectors stored under another recorded model: refuse, with the way out.
+    """
+    recorded = conn.execute(
+        text("""
+            SELECT col_description(a.attrelid, a.attnum) FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = :schema AND c.relname = :table AND a.attname = 'embedding' AND NOT a.attisdropped
+        """),
+        {"schema": schema_name, "table": table_name},
+    ).scalar()
+    if recorded == required_model:
+        return
+    populated = conn.execute(
+        text(f"SELECT EXISTS (SELECT 1 FROM {schema_name}.{table_name} WHERE embedding IS NOT NULL)")
+    ).scalar()
+    if not populated:
+        # Bound, not inlined: a model id holds colons, which text() would read as bind markers.
+        # psycopg2 interpolates client-side, so a parameter works in a utility statement.
+        try:
+            conn.execute(
+                text(f"COMMENT ON COLUMN {schema_name}.{table_name}.embedding IS :model"), {"model": required_model}
+            )
+            conn.commit()
+        except DBAPIError as e:
+            # COMMENT needs ownership; with migrations run by another role (migration_database_url)
+            # the server's role may not own the table. Recording is a convenience: never fail boot on it.
+            conn.rollback()
+            logger.warning(
+                f"Could not record embedding model {required_model!r} on {schema_name}.{table_name}.embedding "
+                f"({type(e.orig).__name__ if e.orig is not None else type(e).__name__}); a later model "
+                "change will not be detected until the table's owner records it or `reembed` runs."
+            )
+            return
+        logger.info(f"Recorded embedding model {required_model!r} on {schema_name}.{table_name}.embedding")
+        return
+    if recorded is None:
+        logger.warning(
+            f"{schema_name}.{table_name}.embedding has no recorded embedding model, so a model change since "
+            f"its vectors were written cannot be detected. If HINDSIGHT_API_EMBEDDINGS_* changed since then "
+            f"(not just the dimension), recall is comparing vectors from two models: run "
+            f"`hindsight-admin reembed --schema {schema_name}` with the current settings, which also records "
+            f"the model ({required_model!r}) so this check can guard it from then on."
+        )
+        return
+    raise RuntimeError(
+        f"Cannot start: {schema_name}.{table_name} holds vectors from embedding model {recorded!r}, but "
+        f"{required_model!r} is configured. Vectors from two models are not comparable even at the same "
+        f"dimension: recall would silently match noise. Either configure {recorded!r} again, or move the "
+        f"stored vectors: run `hindsight-admin reembed --schema {schema_name}` with the new model's settings "
+        f"(servers may keep running on the old one meanwhile), start the servers on the new model, then run "
+        f"`hindsight-admin reembed --finish`. If the stored vectors do come from the configured model (the same "
+        f"model behind another provider name), record that instead: "
+        f"COMMENT ON COLUMN {schema_name}.{table_name}.embedding IS '{required_model}';"
+    )
 
 
 #: Appended to a refused backend switch when knowledge-bank passages are among the populated tables.
@@ -1813,6 +1889,7 @@ def _migrate_one_schema_pg(
     pg_search_tokenizer: str | None,
     ensure_extensions: bool,
     store_owned_memories: bool = False,
+    embedding_model: str | None = None,
 ) -> str:
     """Run migrations + post-migration extension setup for a SINGLE PG schema.
 
@@ -1830,6 +1907,7 @@ def _migrate_one_schema_pg(
             schema=schema,
             vector_extension=vector_extension,
             store_owned_memories=store_owned_memories,
+            embedding_model=embedding_model,
         )
     if ensure_extensions:
         ensure_vector_extension(
@@ -1878,6 +1956,7 @@ def run_migrations_for_schemas(
     pg_search_tokenizer: str | None = None,
     ensure_extensions: bool = True,
     store_owned_memories: bool = False,
+    embedding_model: str | None = None,
 ) -> None:
     """Run PostgreSQL migrations for many schemas, up to ``concurrency`` at once.
 
@@ -1919,6 +1998,7 @@ def run_migrations_for_schemas(
                 "pg_search_tokenizer": pg_search_tokenizer,
                 "ensure_extensions": ensure_extensions,
                 "store_owned_memories": store_owned_memories,
+                "embedding_model": embedding_model,
             },
         )
         return
@@ -1937,6 +2017,7 @@ def run_migrations_for_schemas(
         pg_search_tokenizer=pg_search_tokenizer,
         ensure_extensions=ensure_extensions,
         store_owned_memories=store_owned_memories,
+        embedding_model=embedding_model,
     )
 
     effective = max(1, min(concurrency, len(schemas)))
